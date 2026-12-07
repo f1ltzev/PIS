@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>PIS — Planetary Intelligence System</title>
+  <meta name="description" content="PIS Web Foundation — интерактивный геопространственный интерфейс планеты (демо)." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='none' stroke='%2343f0e0' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%2343f0e0'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <div id="app" data-level="planet">
+    <svg id="map" role="application" aria-label="Interactive world map">
+      <defs>
+        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="2.2" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <radialGradient id="vignette" cx="50%" cy="50%" r="75%">
+          <stop offset="55%" stop-color="#000" stop-opacity="0" />
+          <stop offset="100%" stop-color="#000" stop-opacity="0.65" />
+        </radialGradient>
+      </defs>
+      <!-- Map-space layers: transformed by zoom. Each layer is independent (plan §11.3). -->
+      <g id="viewport">
+        <g class="layer layer-base">
+          <path class="sphere" />
+          <path class="graticule" />
+        </g>
+        <g class="layer layer-countries"></g>
+        <g class="layer layer-country-lines">
+          <path class="borders-glow" />
+          <path class="borders" />
+        </g>
+        <g class="layer layer-regions"></g>
+        <g class="layer layer-region-lines">
+          <path class="region-borders" />
+          <path class="country-outline-glow" />
+          <path class="country-outline" />
+          <path class="region-selected" />
+        </g>
+        <!-- Reserved for future thematic data layers (events, observations). Empty in v0. -->
+        <g class="layer layer-data" data-reserved="true"></g>
+      </g>
+      <!-- Screen-space layers: constant size, positioned from map coordinates. -->
+      <g id="overlay">
+        <g class="layer labels-countries"></g>
+        <g class="layer labels-regions"></g>
+        <g class="layer layer-cities"></g>
+        <g class="layer layer-marks"></g>
+      </g>
+      <rect class="vignette" width="100%" height="100%" fill="url(#vignette)" pointer-events="none" />
+    </svg>
+
+    <div class="progress" aria-hidden="true"></div>
+
+    <header class="hud hud-top-left">
+      <a class="brand" href="#/" aria-label="PIS — home">
+        <span class="brand-mark" aria-hidden="true"><i></i></span>
+        <span class="brand-text"><b>PIS</b><small>Planetary Intelligence System</small></span>
+      </a>
+      <div class="mode"><span class="mode-dot"></span><span id="mode-title">GLOBAL OVERVIEW</span></div>
+      <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+    </header>
+
+    <div class="hud hud-top-right">
+      <div class="search" id="search">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="M13 13l4 4" /></svg>
+        <input id="search-input" type="search" autocomplete="off" spellcheck="false" role="combobox"
+               aria-expanded="false" aria-controls="search-results" aria-autocomplete="list" />
+        <kbd>/</kbd>
+        <ul id="search-results" role="listbox" hidden></ul>
+      </div>
+      <button class="lang" id="lang" type="button" aria-label="Language">RU</button>
+    </div>
+
+    <aside class="panel" id="panel" aria-live="polite">
+      <button class="panel-grip" id="panel-grip" type="button" aria-label="Toggle panel"><span></span></button>
+      <div class="panel-inner" id="panel-inner"></div>
+    </aside>
+
+    <footer class="hud hud-bottom-left">
+      <div class="levels" id="levels" aria-label="Level"></div>
+      <div class="zoom-ctl">
+        <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+        <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+        <button type="button" id="zoom-home" aria-label="Fit view">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4" /></svg>
+        </button>
+      </div>
+      <div class="hints" id="hints"></div>
+    </footer>
+
+    <div class="hud hud-bottom-right">
+      <div class="legend" id="legend"></div>
+      <div class="demo-badge" id="demo-badge"></div>
+    </div>
+
+    <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+    <div class="toast" id="toast" role="status" hidden></div>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

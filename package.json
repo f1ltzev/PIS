@@ -1,0 +1,28 @@
+{
+  "name": "pis-web-foundation",
+  "version": "0.1.0",
+  "description": "PIS Web Foundation — interactive planet map prototype",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "data": "node --max-old-space-size=4096 scripts/build-data.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "d3-geo": "^3.1.2",
+    "d3-interpolate": "^3.0.2",
+    "d3-selection": "^3.0.1",
+    "d3-transition": "^3.0.2",
+    "d3-zoom": "^3.0.1",
+    "topojson-client": "^3.1.0"
+  },
+  "devDependencies": {
+    "topojson-server": "^3.0.1",
+    "topojson-simplify": "^3.0.3",
+    "vite": "^8.4.1"
+  }
+}
