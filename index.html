@@ -12,47 +12,50 @@
 </head>
 <body>
   <div id="app" data-level="planet">
-    <svg id="map" role="application" aria-label="Interactive world map">
-      <defs>
-        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="2.2" result="b" />
-          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-        </filter>
-        <radialGradient id="vignette" cx="50%" cy="50%" r="75%">
-          <stop offset="55%" stop-color="#000" stop-opacity="0" />
-          <stop offset="100%" stop-color="#000" stop-opacity="0.65" />
-        </radialGradient>
-      </defs>
-      <!-- Map-space layers: transformed by zoom. Each layer is independent (plan §11.3). -->
-      <g id="viewport">
-        <g class="layer layer-base">
-          <path class="sphere" />
-          <path class="graticule" />
+    <!-- The map is three stacked SVG layers, each composited separately, so a hover or a
+         label change repaints only its own layer instead of all the geometry. -->
+    <div id="map" role="application" aria-label="Interactive world map">
+      <!-- 1. Base geometry: transformed by zoom; repaints only while the view moves. -->
+      <svg class="map-layer" id="map-base">
+        <g class="viewport">
+          <g class="layer layer-base">
+            <path class="sphere" />
+            <path class="graticule" />
+            <path class="land" />
+          </g>
+          <g class="layer layer-country-lines">
+            <path class="borders-glow" />
+            <path class="borders" />
+          </g>
+          <path class="regions-tint" />
+          <g class="layer layer-region-lines">
+            <path class="region-borders" />
+            <path class="country-outline-glow" />
+            <path class="country-outline" />
+          </g>
         </g>
-        <g class="layer layer-countries"></g>
-        <g class="layer layer-country-lines">
-          <path class="borders-glow" />
-          <path class="borders" />
+      </svg>
+      <!-- 2. Highlight: hover and selection. Changes often, holds only a few paths. -->
+      <svg class="map-layer" id="map-hl" aria-hidden="true">
+        <g class="viewport">
+          <path class="sel-country" />
+          <path class="sel-region-fill" />
+          <path class="hover-shape" />
+          <path class="sel-region-glow" />
+          <path class="sel-region" />
+          <!-- Reserved for future thematic data layers (events, observations). Empty in v0. -->
+          <g class="layer layer-data" data-reserved="true"></g>
         </g>
-        <g class="layer layer-regions"></g>
-        <g class="layer layer-region-lines">
-          <path class="region-borders" />
-          <path class="country-outline-glow" />
-          <path class="country-outline" />
-          <path class="region-selected" />
-        </g>
-        <!-- Reserved for future thematic data layers (events, observations). Empty in v0. -->
-        <g class="layer layer-data" data-reserved="true"></g>
-      </g>
-      <!-- Screen-space layers: constant size, positioned from map coordinates. -->
-      <g id="overlay">
+      </svg>
+      <!-- 3. Screen-space overlay: labels, city markers, selection ring (constant size). -->
+      <svg class="map-layer" id="map-over">
         <g class="layer labels-countries"></g>
         <g class="layer labels-regions"></g>
         <g class="layer layer-cities"></g>
         <g class="layer layer-marks"></g>
-      </g>
-      <rect class="vignette" width="100%" height="100%" fill="url(#vignette)" pointer-events="none" />
-    </svg>
+      </svg>
+      <div class="vignette" aria-hidden="true"></div>
+    </div>
 
     <div class="progress" aria-hidden="true"></div>
 
@@ -78,6 +81,9 @@
 
     <aside class="panel" id="panel" aria-live="polite">
       <button class="panel-grip" id="panel-grip" type="button" aria-label="Toggle panel"><span></span></button>
+      <button class="panel-toggle" id="panel-toggle" type="button" aria-controls="panel-inner" aria-expanded="true">
+        <svg viewBox="0 0 10 16" aria-hidden="true"><path d="M3 3l5 5-5 5" /></svg>
+      </button>
       <div class="panel-inner" id="panel-inner"></div>
     </aside>
 

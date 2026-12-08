@@ -35,10 +35,19 @@ function rewind(geometry) {
   return geometry;
 }
 
-function simplified(objects, quant, keep) {
+/** Simplify to keep a share of points, or fewer when a vertex budget is given. */
+function simplified(objects, quant, keep, name, budget) {
+  // topojson-server mutates its input; work on a deep copy so the same features can be
+  // simplified again at another level of detail.
+  objects = structuredClone(name ? { [name]: objects } : objects);
   let topo = topology(objects, quant);
   topo = presimplify(topo, sphericalTriangleArea);
-  topo = simplify(topo, quantile(topo, 1 - keep));
+  if (budget) {
+    let n = 0;
+    for (const arc of topo.arcs) n += arc.length;
+    keep = Math.min(keep, budget / n);
+  }
+  topo = simplify(topo, quantile(topo, keep)); // weights sorted descending: p = share of points kept
   // simplify() keeps each point's weight as a 3rd coordinate; rebuild a clean, quantized topology.
   const out = {};
   for (const [name, obj] of Object.entries(topo.objects)) {
@@ -48,6 +57,10 @@ function simplified(objects, quant, keep) {
   }
   return topology(out, quant);
 }
+// Vertex budgets per detail level.
+const COUNTRY_BUDGET = 35000; // all regions of one country, drawn at country zoom
+const REGION_BUDGET = 4000; // one selected region's outline, drawn at region zoom
+
 function strip(g) {
   const two = (c) => (typeof c[0] === 'number' ? [c[0], c[1]] : c.map(two));
   return { ...g, coordinates: two(g.coordinates) };
@@ -88,8 +101,11 @@ const countryMeta = new Map(
     },
   ])
 );
-const worldSize = write('world.json', simplified({ countries: { type: 'FeatureCollection', features: countries } }, 5e4, 0.3));
-console.log(`world.json  ${(worldSize / 1024).toFixed(0)} KB, ${countries.length} countries`);
+// Level of detail: the planet view draws world-lo; world.json (detailed) is used once zoomed in.
+const worldFC = { type: 'FeatureCollection', features: countries };
+const worldSize = write('world.json', simplified(worldFC, 5e4, 0.3, 'countries'));
+const worldLoSize = write('world-lo.json', simplified(worldFC, 2e4, 0.06, 'countries'));
+console.log(`world.json  ${(worldSize / 1024).toFixed(0)} KB, world-lo.json ${(worldLoSize / 1024).toFixed(0)} KB, ${countries.length} countries`);
 
 // ---------- Regions (admin-1) ----------
 const admin1 = read('ne_10m_admin_1_states_provinces.geojson');
@@ -108,6 +124,7 @@ for (const f of admin1.features) {
       iso: clean(p.iso_3166_2),
       lat: round(p.latitude, 3),
       lon: round(p.longitude, 3),
+      df: String(p.adm1_code).replace(/[^A-Za-z0-9_-]/g, (c) => '_' + c.charCodeAt(0).toString(16)), // detail file name
       _alt: [p.name, p.name_en, p.name_alt, p.gn_name, p.woe_name].filter(Boolean).map((s) => s.toLowerCase()),
     },
     geometry: rewind(f.geometry),
@@ -138,7 +155,7 @@ for (const f of places.features) {
 
 // ---------- Per-country files + index ----------
 const index = [];
-let totalRegions = 0, totalCities = 0, fallbackAssign = 0;
+let totalRegions = 0, totalCities = 0, fallbackAssign = 0, regionBytes = 0;
 for (const [id, meta] of countryMeta) {
   const regions = regionsByCountry.get(id) || [];
   const cities = (citiesByCountry.get(id) || []).sort((a, b) => a.rank - b.rank || b.cap - a.cap);
@@ -170,9 +187,13 @@ for (const [id, meta] of countryMeta) {
   const unitType = Object.entries(typeCount).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
 
   if (regions.length || cities.length) {
-    const keep = regions.length > 60 ? 0.08 : 0.15;
-    const topo = regions.length ? simplified({ regions: { type: 'FeatureCollection', features: regions } }, 4e4, keep) : null;
+    // Country level: coarse enough to fit the vertex budget (Russia ~2%, small countries up to 15%).
+    const topo = regions.length ? simplified({ type: 'FeatureCollection', features: regions }, 4e4, 0.3, 'regions', COUNTRY_BUDGET) : null;
     write(`country/${id}.json`, { id, regions: topo, cities });
+    // Region level: a detailed outline per region, loaded only when that region is selected.
+    for (const r of regions) {
+      regionBytes += write(`region/${r.properties.df}.json`, simplified({ type: 'FeatureCollection', features: [r] }, 3e4, 0.6, 'region', REGION_BUDGET));
+    }
   }
   totalRegions += regions.length;
   totalCities += cities.length;
@@ -185,6 +206,6 @@ write('index.json', {
   totals: { countries: index.length, regions: totalRegions, cities: totalCities },
 });
 const orphanRegions = [...regionsByCountry.keys()].filter((k) => !countryMeta.has(k));
-console.log(`regions ${totalRegions}, cities ${totalCities}, nearest-fallback ${fallbackAssign}`);
+console.log(`regions ${totalRegions}, cities ${totalCities}, nearest-fallback ${fallbackAssign}, region detail files ${(regionBytes / 1048576).toFixed(1)} MB`);
 console.log(`countries without regions: ${index.filter((c) => !c.regions).map((c) => c.id).join(' ')}`);
 console.log(`admin-1 codes with no country: ${orphanRegions.join(' ') || 'none'}`);
