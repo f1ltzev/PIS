@@ -1,0 +1,38 @@
+[project]
+name = "pis-backend"
+version = "0.1.0"
+description = "PIS backend: source ingestion, persistence and API for the existing map frontend"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14",
+    # Pure-Python driver: compiled drivers are blocked by Windows application control on this machine.
+    # On Linux, psycopg can be used instead by changing DATABASE_URL to postgresql+psycopg://
+    "pg8000>=1.31",
+    "pydantic-settings>=2.6",
+    "httpx>=0.28",
+    "redis>=5.2",
+    "geoalchemy2>=0.16",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+# Application, not a library: uv manages the environment, nothing is built or installed as a package.
+[tool.uv]
+package = false
+# Build SQLAlchemy from source without its Cython extensions (pure Python): the compiled
+# .pyd files are blocked by Windows application control on this machine.
+no-binary-package = ["sqlalchemy"]
+
+[tool.uv.extra-build-variables]
+sqlalchemy = { DISABLE_SQLALCHEMY_CEXT = "1" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

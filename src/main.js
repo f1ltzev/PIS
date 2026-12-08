@@ -1,13 +1,19 @@
 import { select } from 'd3-selection';
 import { zoom, zoomIdentity } from 'd3-zoom';
 import 'd3-transition';
-import { geoNaturalEarth1, geoPath, geoGraticule10, geoArea } from 'd3-geo';
-import { feature, mesh } from 'topojson-client';
+import { REF_W, REF_H, SPHERE_BOUNDS } from './geo.js';
 import { t, nm, altName, getLang, setLang } from './i18n.js';
+import { createNewsController } from './news/controller.js';
+import { newsCount, newsSectionHtml, renderNewsLayer } from './news/render.js';
+import { newsState } from './news/state.js';
+import { createEventsController } from './events/controller.js';
+import { eventAt, eventCount, eventsSectionHtml, renderEventsLayer } from './events/render.js';
+import { evState, setTab } from './events/state.js';
+import { createHazardsController, hazardAt, hazardsSectionHtml, hazardTip, hzState, renderHazardsLayer } from './hazards/layer.js';
+import { clearResearch, researchActive, researchFormHtml, researchResultsHtml, runResearch, runSynthesis } from './research/panel.js';
 import './style.css';
 
 const BASE = import.meta.env.BASE_URL;
-const REF_W = 1000;
 const MAX_ZOOM_FACTOR = 3000;
 const FLY_MS = 900;
 const LEVELS = ['planet', 'country', 'region', 'city'];
@@ -15,14 +21,19 @@ const LEVELS = ['planet', 'country', 'region', 'city'];
 // ---------------------------------------------------------------- DOM
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
-const svg = select('#map');
-const viewport = svg.select('#viewport');
-const gCountries = svg.select('.layer-countries');
-const gRegions = svg.select('.layer-regions');
-const gCountryLabels = svg.select('.labels-countries');
-const gRegionLabels = svg.select('.labels-regions');
-const gCities = svg.select('.layer-cities');
-const gMarks = svg.select('.layer-marks');
+const mapEl = select('#map'); // zoom target: a plain div wrapping the three SVG layers
+const viewports = mapEl.selectAll('.viewport');
+const base = select('#map-base');
+const hl = select('#map-hl');
+const gCountryLabels = select('.labels-countries');
+const gRegionLabels = select('.labels-regions');
+const gCities = select('.layer-cities');
+const gMarks = select('.layer-marks');
+const gData = hl.select('.layer-data'); // backend data (map space; marker size kept constant via --k)
+const gHazards = gData.append('g').attr('class', 'hazards-g'); // natural hazards (official feeds), lowest
+const gNews = gData.append('g').attr('class', 'news-g'); // news mentions: circles
+const gEvents = gData.append('g').attr('class', 'events-g'); // events: diamonds, above the news
+const hoverShape = hl.select('.hover-shape').node();
 const tooltip = $('#tooltip');
 const panelInner = $('#panel-inner');
 const panel = $('#panel');
@@ -31,49 +42,6 @@ const searchResults = $('#search-results');
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = (n) => n.toLocaleString(getLang() === 'ru' ? 'ru-RU' : 'en-US');
-
-// ---------------------------------------------------------------- Projection
-const projection = geoNaturalEarth1();
-projection.fitWidth(REF_W, { type: 'Sphere' });
-const path = geoPath(projection);
-const [[, ], [, REF_H]] = path.bounds({ type: 'Sphere' });
-const SPHERE_BOUNDS = [[0, 0], [REF_W, REF_H]];
-
-/** Reverse polygons whose ring order means "the whole sphere minus this shape". */
-function sanitize(f) {
-  const g = f.geometry;
-  if (!g) return f;
-  const fix = (rings) => (geoArea({ type: 'Polygon', coordinates: rings }) > 2 * Math.PI ? rings.map((r) => r.slice().reverse()) : rings);
-  if (g.type === 'Polygon') g.coordinates = fix(g.coordinates);
-  else if (g.type === 'MultiPolygon') g.coordinates = g.coordinates.map(fix);
-  return f;
-}
-
-/**
- * Bounds for zooming. Starts from the largest polygon and adds only parts that are
- * reasonably close, so far-flung islands or pieces split by the antimeridian
- * (Chukotka, overseas territories) don't zoom the map out to the whole world.
- */
-function focusBounds(f) {
-  const g = f.geometry;
-  const polys = g.type === 'MultiPolygon' ? g.coordinates.map((c) => ({ type: 'Polygon', coordinates: c })) : [g];
-  const items = polys
-    .map((p) => ({ b: path.bounds(p), a: path.area(p) }))
-    .filter((i) => Number.isFinite(i.b[0][0]))
-    .sort((a, b) => b.a - a.a);
-  if (!items.length) return path.bounds(f);
-  let [[x0, y0], [x1, y1]] = items[0].b;
-  for (const { b } of items.slice(1)) {
-    const size = Math.max(x1 - x0, y1 - y0, 3);
-    const dx = Math.max(0, b[0][0] - x1, x0 - b[1][0]);
-    const dy = Math.max(0, b[0][1] - y1, y0 - b[1][1]);
-    if (Math.hypot(dx, dy) < size * 0.6) {
-      x0 = Math.min(x0, b[0][0]); y0 = Math.min(y0, b[0][1]);
-      x1 = Math.max(x1, b[1][0]); y1 = Math.max(y1, b[1][1]);
-    }
-  }
-  return [[x0, y0], [x1, y1]];
-}
 
 // ---------------------------------------------------------------- State
 const state = {
@@ -89,24 +57,44 @@ let index, countriesById, worldFeatures, worldById;
 let cur = zoomIdentity;
 let homeK = 1;
 let navToken = 0;
+// Prepared country data, most recently used last. Bounded so long sessions don't grow memory.
 const cache = new Map();
+const CACHE_MAX = 6;
+function cacheGet(id) {
+  const v = cache.get(id);
+  if (v) { cache.delete(id); cache.set(id, v); }
+  return v;
+}
+function cachePut(id, v) {
+  cache.set(id, v);
+  while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+}
 const isTouch = matchMedia('(pointer: coarse)').matches;
 
 // ---------------------------------------------------------------- Zoom
 const zoomer = zoom()
   .clickDistance(5)
   .on('zoom', (e) => {
+    const kChanged = e.transform.k !== cur.k;
     cur = e.transform;
-    viewport.attr('transform', cur);
+    viewports.attr('transform', cur);
+    if (kChanged) { scaleStrokes(); gData.node().style.setProperty('--k', cur.k); }
     scheduleOverlay();
   })
-  .on('end', () => scheduleOverlay(true));
-svg.call(zoomer).on('dblclick.zoom', null);
+  .on('end', () => { scheduleOverlay(true); applyWorldLod(); });
+mapEl.call(zoomer).on('dblclick.zoom', null);
+
+// Stroked map-space paths: widths come from CSS (read once), divided by the zoom scale.
+const stroked = [...document.querySelectorAll('.sphere, .graticule, .borders, .borders-glow, .region-borders, .country-outline, .country-outline-glow, .sel-region-glow, .sel-region')];
+for (const el of stroked) el.__sw = parseFloat(getComputedStyle(el).strokeWidth) || 1;
+function scaleStrokes() {
+  for (const el of stroked) el.style.strokeWidth = `${el.__sw / cur.k}px`;
+}
 
 function fitArea() {
   const W = innerWidth, H = innerHeight;
   if (W > 820) {
-    const pw = panel.offsetWidth || 360;
+    const pw = panel.classList.contains('collapsed') ? -24 : panel.offsetWidth || 360;
     return { x0: 32, y0: 150, x1: W - pw - 48, y1: H - 90 };
   }
   const ph = panel.classList.contains('collapsed') ? 64 : Math.min(panel.offsetHeight, H * 0.5);
@@ -132,8 +120,8 @@ function updateZoomExtent() {
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches || new URLSearchParams(location.search).has('static');
 function flyTo(transform, ms = FLY_MS) {
-  if (ms === 0 || reducedMotion) svg.interrupt().call(zoomer.transform, transform);
-  else svg.transition('fly').duration(ms).call(zoomer.transform, transform);
+  if (ms === 0 || reducedMotion) mapEl.interrupt('fly').call(zoomer.transform, transform);
+  else mapEl.transition('fly').duration(ms).call(zoomer.transform, transform);
 }
 
 function targetTransform() {
@@ -145,40 +133,36 @@ function targetTransform() {
   return fitTransform(SPHERE_BOUNDS, 1);
 }
 
-$('#zoom-in').onclick = () => svg.transition().duration(300).call(zoomer.scaleBy, 1.8);
-$('#zoom-out').onclick = () => svg.transition().duration(300).call(zoomer.scaleBy, 1 / 1.8);
+$('#zoom-in').onclick = () => mapEl.transition().duration(300).call(zoomer.scaleBy, 1.8);
+$('#zoom-out').onclick = () => mapEl.transition().duration(300).call(zoomer.scaleBy, 1 / 1.8);
 $('#zoom-home').onclick = () => flyTo(targetTransform(), 600);
 
 // ---------------------------------------------------------------- Data
-async function loadJSON(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${url}`);
-  return res.json();
+// All fetching, parsing and projection happens in a worker (src/geo.worker.js).
+const geoWorker = new Worker(new URL('./geo.worker.js', import.meta.url), { type: 'module' });
+const pending = new Map();
+let reqId = 0;
+geoWorker.onmessage = ({ data }) => {
+  const p = pending.get(data.id);
+  pending.delete(data.id);
+  if (data.error) p.reject(new Error(data.error));
+  else p.resolve(data.result);
+};
+function geoRequest(kind, file) {
+  const url = new URL(`${BASE}data/${file}`, location.href).href;
+  return new Promise((resolve, reject) => {
+    const id = ++reqId;
+    pending.set(id, { resolve, reject });
+    geoWorker.postMessage({ id, kind, url });
+  });
 }
 
 async function loadCountry(id) {
-  if (cache.has(id)) return cache.get(id);
-  const raw = await loadJSON(`${BASE}data/country/${id}.json`);
-  const data = { id, regions: [], cities: raw.cities, outline: null, inner: null };
-  if (raw.regions) {
-    const obj = raw.regions.objects.regions;
-    data.regions = feature(raw.regions, obj).features.map((f) => {
-      sanitize(f);
-      const b = path.bounds(f);
-      const p = f.properties;
-      return Object.assign(f, {
-        d: path(f),
-        focus: focusBounds(f),
-        refW: b[1][0] - b[0][0],
-        lp: projection([p.lon, p.lat]),
-      });
-    });
-    data.inner = path(mesh(raw.regions, obj, (a, b) => a !== b));
-    data.outline = path(mesh(raw.regions, obj, (a, b) => a === b));
-    data.regionById = new Map(data.regions.map((r) => [r.id, r]));
-  }
-  for (const c of data.cities) c.p = projection([c.lon, c.lat]);
-  cache.set(id, data);
+  const hit = cacheGet(id);
+  if (hit) return hit;
+  const data = await geoRequest('country', `country/${id}.json`);
+  data.regionById = new Map(data.regions.map((r) => [r.id, r]));
+  cachePut(id, data);
   return data;
 }
 
@@ -202,6 +186,7 @@ const up = () => {
 };
 
 async function applyRoute() {
+  if (!index) return; // boot failed or still loading; boot() applies the route itself
   const token = ++navToken;
   const route = parseHash();
   const prevLevel = state.level;
@@ -246,7 +231,7 @@ async function applyRoute() {
       return;
     }
   } else {
-    state.data = hasFile ? cache.get(country.id) : null;
+    state.data = hasFile ? cacheGet(country.id) : null;
     state.status = 'ready';
   }
 
@@ -274,66 +259,121 @@ async function applyRoute() {
 addEventListener('hashchange', applyRoute);
 
 // ---------------------------------------------------------------- Static map layers
-function drawWorld(topo) {
-  const obj = topo.objects.countries;
-  worldFeatures = feature(topo, obj).features.map((f) => {
-    sanitize(f);
-    const p = f.properties;
-    return Object.assign(f, { d: path(f), focus: focusBounds(f), lp: projection([p.lx, p.ly]), area: path.area(f) });
-  });
+// World level of detail: world-lo (≈8.5k points) draws the planet; the detailed world
+// (≈27k points) loads in the background and is drawn only when zoomed in past LOD_K.
+const LOD_K = 2.2;
+const world = { lo: null, hi: null, drawn: null };
+function drawWorld(w) {
+  // Hit-testing and highlights use the most detailed shapes available.
+  worldFeatures = w.countries;
   worldById = new Map(worldFeatures.map((f) => [f.id, f]));
-
-  svg.select('.sphere').attr('d', path({ type: 'Sphere' }));
-  svg.select('.graticule').attr('d', path(geoGraticule10()));
-  gCountries
-    .selectAll('path')
-    .data(worldFeatures, (d) => d.id)
-    .join('path')
-    .attr('class', 'country')
-    .attr('d', (d) => d.d);
-  const borders = path(mesh(topo, obj, (a, b) => a !== b));
-  const coast = path(mesh(topo, obj, (a, b) => a === b));
-  svg.select('.borders').attr('d', borders + coast);
-  svg.select('.borders-glow').attr('d', borders + coast);
+  base.select('.sphere').attr('d', w.sphere);
+  base.select('.graticule').attr('d', w.graticule);
+}
+function applyWorldLod() {
+  const want = world.hi && cur.k > homeK * LOD_K ? world.hi : world.lo;
+  if (!want || want === world.drawn) return;
+  world.drawn = want;
+  base.select('.land').attr('d', want.land);
+  base.select('.borders').attr('d', want.borders);
+  base.select('.borders-glow').attr('d', want.borders);
 }
 
-// Country hover + click (delegated)
-gCountries
-  .on('pointermove', (e) => {
-    const d = e.target.__data__;
-    if (!d) return;
-    const entry = countriesById.get(d.id);
-    setHover(e.target);
-    showTooltip(e, nm(entry || d.properties), entry?.id === state.country?.id ? '' : t('level.country'));
-  })
-  .on('pointerleave', () => { setHover(null); hideTooltip(); })
-  .on('click', (e) => {
-    const d = e.target.__data__;
-    if (!d || d.id === state.country?.id) return;
-    navigate(d.id);
-  });
+// ---------------------------------------------------------------- Hit-testing
+// Pointer → shape in JS: bounding box first, then even-odd point-in-polygon on the
+// projected outlines the worker recorded. No hidden DOM paths for the browser to hit-test.
+function inShape(h, x, y) {
+  const b = h.bbox;
+  if (x < b[0] || x > b[2] || y < b[1] || y > b[3]) return false;
+  const { xy, starts } = h;
+  let inside = false;
+  for (let r = 0; r < starts.length; r++) {
+    const s = starts[r] * 2, e = (r + 1 < starts.length ? starts[r + 1] : xy.length / 2) * 2;
+    for (let i = s, j = e - 2; i < e; j = i, i += 2) {
+      const yi = xy[i + 1], yj = xy[j + 1];
+      if (yi > y !== yj > y && x < ((xy[j] - xy[i]) * (y - yi)) / (yj - yi) + xy[i]) inside = !inside;
+    }
+  }
+  return inside;
+}
+function pickShape(list, x, y) {
+  let best = null;
+  for (const f of list) if (inShape(f.hit, x, y) && (!best || f.area < best.area)) best = f;
+  return best;
+}
+/** What is under a screen point: { kind, d } or null. */
+function hitAt(cx, cy) {
+  const [x, y] = cur.invert([cx, cy]);
+  if (state.level !== 'planet' && state.data?.regions.length) {
+    const r = pickShape(state.data.regions, x, y);
+    if (r) return { kind: 'region', d: r };
+  }
+  const c = pickShape(worldFeatures, x, y);
+  if (!c) return null;
+  if (c.id === state.country?.id && state.data?.regions.length) return null;
+  return { kind: 'country', d: c };
+}
 
-gRegions
-  .on('pointermove', (e) => {
-    const d = e.target.__data__;
-    if (!d) return;
-    setHover(e.target);
-    showTooltip(e, nm(d.properties), d.properties.type || t('level.region'));
-  })
-  .on('pointerleave', () => { setHover(null); hideTooltip(); })
-  .on('click', (e) => {
-    const d = e.target.__data__;
-    if (!d) return;
-    if (d === state.region && state.level === 'region') return;
-    navigate(state.country.id, d.id);
-  });
+let pointerDown = false;
+mapEl.on('pointerdown.hit', () => { pointerDown = true; setHover(null); hideTooltip(); })
+  .on('pointerup.hit pointercancel.hit', () => { pointerDown = false; });
+mapEl.node().addEventListener('pointermove', (e) => {
+  if (pointerDown || !worldFeatures || e.target.closest('.city')) return;
+  const ev = eventAt(cur, e.clientX, e.clientY);
+  mapEl.node().classList.toggle('over-event', !!ev);
+  if (ev) {
+    setHover(null);
+    setTooltip(eventPlace(ev), `${t('ev.tip')(ev.n)}${ev.solid ? ` · ${t('ev.tipSolid')(ev.solid)}` : ''} · ${[...ev.cats].map((c) => t('ev.cats')[c]).join(', ')}`);
+    moveTooltip(e);
+    return;
+  }
+  const hz = hazardAt(cur, e.clientX, e.clientY);
+  mapEl.node().classList.toggle('over-event', !!hz);
+  if (hz) {
+    setHover(null);
+    setTooltip(hz.title, hazardTip(hz, t));
+    moveTooltip(e);
+    return;
+  }
+  const h = hitAt(e.clientX, e.clientY);
+  mapEl.node().classList.toggle('over-shape', !!h && !(h.kind === 'country' && h.d.id === state.country?.id));
+  if (!h) { setHover(null); hideTooltip(); return; }
+  if (setHover(h.d, h.kind)) {
+    const n = newsCount(h.kind, h.d.id);
+    const ne = eventCount(h.kind, h.d.id);
+    const extra = (ne ? ` · ${t('ev.tip')(ne)}` : '') + (n ? ` · ${t('news.tip')(n, newsWindowLabel())}` : '');
+    if (h.kind === 'region') setTooltip(nm(h.d.properties), (h.d.properties.type || t('level.region')) + extra);
+    else {
+      const entry = countriesById.get(h.d.id);
+      setTooltip(nm(entry || h.d.properties), (entry?.id === state.country?.id ? '' : t('level.country')) + extra);
+    }
+  }
+  moveTooltip(e);
+});
+mapEl.node().addEventListener('pointerleave', () => { setHover(null); hideTooltip(); });
+mapEl.node().addEventListener('click', (e) => {
+  if (!worldFeatures || e.target.closest('.city')) return;
+  const ev = eventAt(cur, e.clientX, e.clientY);
+  if (ev) { openEventGroup(ev); return; }
+  const hz = hazardAt(cur, e.clientX, e.clientY);
+  if (hz) { openHazard(hz.id); return; }
+  const h = hitAt(e.clientX, e.clientY);
+  if (!h) return;
+  if (h.kind === 'region') {
+    if (!(h.d === state.region && state.level === 'region')) navigate(state.country.id, h.d.id);
+  } else if (h.d.id !== state.country?.id) navigate(h.d.id);
+});
 
-let hoverEl = null;
-function setHover(el) {
-  if (hoverEl === el) return;
-  hoverEl?.classList.remove('hover');
-  hoverEl = el;
-  el?.classList.add('hover');
+// Hover draws the hovered shape into the highlight layer; the base layer is not touched.
+let hovered = null;
+function setHover(d, kind) {
+  if (hovered === d) return false;
+  hovered = d;
+  if (d) {
+    hoverShape.setAttribute('d', d.d);
+    hoverShape.setAttribute('class', `hover-shape kind-${kind}`);
+  } else hoverShape.removeAttribute('d');
+  return true;
 }
 
 // ---------------------------------------------------------------- Dynamic rendering
@@ -342,26 +382,20 @@ function render() {
   app.dataset.status = state.status;
   document.querySelector('.progress').classList.toggle('active', state.status === 'loading');
 
-  // Countries: mark the selected one
-  gCountries.selectAll('path').classed('selected', (d) => d.id === state.country?.id);
-
-  // Regions
+  // Regions: one merged tint path + line meshes (hit-testing is done in JS)
   const regions = state.level !== 'planet' && state.data ? state.data.regions : [];
-  gRegions
-    .selectAll('path')
-    .data(regions, (d) => d.id)
-    .join(
-      (enter) => enter.append('path').attr('class', 'region entering').attr('d', (d) => d.d)
-        .call((s) => setTimeout(() => s.classed('entering', false), 20)),
-    )
-    .classed('selected', (d) => d === state.region)
-    .classed('dim', (d) => !!state.region && d !== state.region);
   const showLines = regions.length > 0;
-  svg.select('.region-borders').attr('d', showLines ? state.data.inner : null);
-  svg.select('.country-outline').attr('d', showLines ? state.data.outline : null);
-  svg.select('.country-outline-glow').attr('d', showLines ? state.data.outline : null);
-  svg.select('.region-selected').attr('d', state.region ? state.region.d : null);
+  setD(base.select('.regions-tint'), showLines ? state.data.fill : null);
+  setD(base.select('.region-borders'), showLines ? state.data.inner : null);
+  setD(base.select('.country-outline'), showLines ? state.data.outline : null);
+  setD(base.select('.country-outline-glow'), showLines ? state.data.outline : null);
   app.classList.toggle('has-regions', showLines);
+
+  // Highlight layer
+  const wf = state.country && worldById.get(state.country.id);
+  setD(hl.select('.sel-country'), state.level !== 'planet' && !showLines && wf ? wf.d : null);
+  drawSelectedRegion();
+  setHover(null);
 
   renderCities();
   renderMarks();
@@ -369,6 +403,150 @@ function render() {
   scheduleOverlay(true);
   renderChrome();
   renderPanel();
+  news.setGeo(state.status === 'ready' && state.country
+    ? { countryId: state.country.id, regionId: state.region?.id || null, cityId: state.city?.id || null }
+    : state.level === 'planet' ? {} : null);
+  const geoKey = `${state.country?.id || ''}|${state.region?.id || ''}|${state.city?.id || ''}`;
+  if (geoKey !== lastGeoKey) { lastGeoKey = geoKey; clearResearch(); }
+  events.setGeo(state.status === 'ready' && state.country
+    ? { countryId: state.country.id, regionId: state.region?.id || null, cityId: state.city?.id || null }
+    : state.level === 'planet' ? {} : null, newsState.hours);
+  hazards.setHours(newsState.hours);
+  drawNews();
+  drawEvents();
+  drawHazards();
+}
+
+// ---------------------------------------------------------------- News layer (backend data)
+// Requests go out only when the selected geography or the time window changes (see src/news).
+const news = createNewsController((kind) => {
+  if (kind === 'coverage') drawNews();
+  fillNewsSlot();
+});
+const newsWindowLabel = () => t('news.windowsLong')[newsState.hours];
+function drawNews() {
+  renderNewsLayer(gNews, {
+    level: state.level,
+    countryId: state.country?.id,
+    regionId: state.region?.id,
+    cityId: state.city?.id,
+    worldById,
+    regionById: state.data?.regionById,
+  });
+}
+// ---------------------------------------------------------------- Event layer (backend data)
+let lastGeoKey = null;
+const events = createEventsController((kind) => {
+  if (kind === 'map' || kind === 'focus') drawEvents();
+  fillNewsSlot();
+});
+function drawEvents() {
+  renderEventsLayer(gEvents, {
+    level: state.level,
+    countryId: state.country?.id,
+    regionId: state.region?.id,
+    cityId: state.city?.id,
+    regionById: state.data?.regionById,
+  });
+}
+// ---------------------------------------------------------------- Hazard layer (official feeds)
+const hazards = createHazardsController((kind) => {
+  if (kind === 'map' || kind === 'detail') drawHazards();
+  fillNewsSlot();
+});
+function drawHazards() {
+  const f = state.level !== 'planet' && state.country && worldById?.get(state.country.id);
+  let clip = null;
+  if (f) {
+    const [x0, y0, x1, y1] = f.hit.bbox;
+    const mx = Math.max(15, (x1 - x0) / 2), my = Math.max(15, (y1 - y0) / 2);
+    clip = [x0 - mx, y0 - my, x1 + mx, y1 + my];
+  }
+  renderHazardsLayer(gHazards, clip);
+}
+function openHazard(id) {
+  if (evState.tab !== 'hazards') setTab('hazards');
+  if (evState.detail) events.close();
+  if (panel.classList.contains('collapsed')) setPanelCollapsed(false, false);
+  hazards.open(id);
+}
+/** Point (projected map space) inside the selected country's outline. */
+const inCountry = (x, y) => {
+  const f = state.country && worldById.get(state.country.id);
+  return !!f && inShape(f.hit, x, y);
+};
+
+const nameOf = (kind, id) => {
+  if (kind === 'country') return nm(countriesById.get(id));
+  if (kind === 'region') return nm(state.data?.regionById?.get(id)?.properties);
+  return nm(state.data?.cities.find((c) => c.id === id));
+};
+const eventPlace = (g) =>
+  (g.cityId && nameOf('city', g.cityId)) || (g.precision !== 'city' && g.regionId && nameOf('region', g.regionId)) || (g.place || '').split(',')[0];
+/** A marker was clicked: list its events in the panel (one event: open it). */
+function openEventGroup(g) {
+  if (evState.tab !== 'events') setTab('events');
+  if (panel.classList.contains('collapsed')) setPanelCollapsed(false, false);
+  events.focus({ key: g.key, label: eventPlace(g), ids: g.ids });
+  if (g.n === 1) events.open(g.ids[0]);
+}
+
+function fillNewsSlot() {
+  const slot = panelInner.querySelector('#news-slot');
+  if (!slot || !index) return;
+  const ctx = {
+    t, esc, fmt, lang: getLang(), hashFor, nameOf, hours: newsState.hours,
+    level: state.level, countryId: state.country?.id, regionId: state.region?.id, cityId: state.city?.id,
+  };
+  const nEv = evState.list.status === 'ready' ? evState.list.total : null;
+  const nNews = newsState.articles.status === 'ready' ? newsState.articles.total : null;
+  const hzCtx = { ...ctx, inCountry };
+  const tab = (id, n) => `<button type="button" role="tab" data-dtab="${id}" aria-selected="${evState.tab === id}" class="${evState.tab === id ? 'on' : ''}">${esc(t('tabs')[id])}${n != null ? ` <b>${fmt(n)}</b>` : ''}</button>`;
+  const seg = `<div class="seg" role="group" aria-label="${esc(t('news.window'))}">${[1, 24, 168].map((h) => `<button type="button" data-news-hours="${h}" class="${h === newsState.hours ? 'on' : ''}">${esc(t('news.windows')[h])}</button>`).join('')}</div>`;
+  const scroll = panelInner.scrollTop;
+  const scope = state.city ? nm(state.city) : state.region ? nm(state.region.properties) : state.country ? nm(state.country) : t('earth');
+  const typing = slot.contains(document.activeElement) && document.activeElement.name === 'q' && slot.querySelector('.slot-body');
+  let body;
+  if (evState.detail) body = eventsSectionHtml({ ...ctx, seg });
+  else if (researchActive()) body = researchResultsHtml({ ...ctx, scope });
+  else body = `<div class="dtabs" role="tablist">${tab('events', nEv)}${tab('news', nNews)}${tab('hazards', null)}</div>` +
+    (evState.tab === 'events' ? eventsSectionHtml({ ...ctx, seg }) : evState.tab === 'hazards' ? seg + hazardsSectionHtml(hzCtx) : newsSectionHtml(ctx));
+  if (typing) {
+    // Keep the search field (and what is being typed) while results update below it.
+    slot.querySelector('.slot-body').innerHTML = body;
+  } else {
+    slot.innerHTML = researchFormHtml(ctx) + `<div class="slot-body">${body}</div>`;
+  }
+  panelInner.scrollTop = scroll;
+}
+
+// Region level of detail: the selected region is drawn from its own detailed file once loaded.
+const regionDetail = new Map(); // df → d, bounded
+function drawSelectedRegion() {
+  const r = state.region;
+  const d = r ? regionDetail.get(r.properties.df) || r.d : null;
+  setD(hl.select('.sel-region-fill'), d);
+  setD(hl.select('.sel-region-glow'), d);
+  setD(hl.select('.sel-region'), d);
+  if (r && !regionDetail.has(r.properties.df) && !r._loading) {
+    r._loading = true;
+    geoRequest('region', `region/${r.properties.df}.json`)
+      .then(({ d: detail }) => {
+        regionDetail.set(r.properties.df, detail);
+        if (regionDetail.size > 40) regionDetail.delete(regionDetail.keys().next().value);
+        if (state.region === r) drawSelectedRegion();
+      })
+      .catch(() => {}) // keep the country-level outline
+      .finally(() => { r._loading = false; });
+  }
+}
+
+/** Set a path's d only when it changes: rewriting a long path string forces a full re-parse. */
+function setD(sel, d) {
+  const n = sel.node();
+  if (n.__d === d) return;
+  n.__d = d;
+  if (d) n.setAttribute('d', d); else n.removeAttribute('d');
 }
 
 function visibleCities() {
@@ -386,6 +564,7 @@ function renderCities() {
     .join((enter) => {
       const e = enter.append('g').attr('class', 'city');
       e.append('circle').attr('class', 'hit').attr('r', isTouch ? 14 : 9);
+      e.append('circle').attr('class', 'halo');
       e.append('circle').attr('class', 'dot');
       e.append('text').attr('class', 'city-label').attr('x', 8).attr('dy', '0.35em');
       return e;
@@ -394,9 +573,10 @@ function renderCities() {
     .classed('cap1', (d) => d.cap === 1)
     .classed('selected', (d) => d === state.city);
   g.select('.dot').attr('r', (d) => (d.cap === 2 ? 4 : d.cap === 1 ? 3.2 : 2.5));
-  g.select('text').text((d) => nm(d));
-  g.on('pointerenter', (e, d) => showTooltip(e, nm(d), d.cap === 2 ? t('cap2') : t('level.city')))
-    .on('pointermove', (e, d) => showTooltip(e, nm(d), d.cap === 2 ? t('cap2') : t('level.city')))
+  g.select('.halo').attr('r', (d) => (d.cap === 2 ? 8 : 0));
+  g.select('text').text((d) => { d._lw = undefined; return nm(d); }).each(function () { this.__shown = undefined; });
+  g.on('pointerenter', (e, d) => { setTooltip(nm(d), d.cap === 2 ? t('cap2') : t('level.city')); moveTooltip(e); })
+    .on('pointermove', moveTooltip)
     .on('pointerleave', hideTooltip)
     .on('click', (e, d) => {
       e.stopPropagation();
@@ -438,8 +618,10 @@ function buildLabels() {
     .selectAll('text')
     .data(countryLabelData, (d) => d.id)
     .join('text')
+    .order() // DOM order = label priority; the collision pass walks the DOM
     .attr('class', (d) => `clabel ml${Math.min(6, Math.max(2, Math.floor(d.ml)))}${d.self ? ' self' : ''}`)
-    .text((d) => d.text);
+    .text((d) => d.text)
+    .each(function () { this.__shown = undefined; });
 
   regionLabelData = state.level !== 'planet' && state.data
     ? state.data.regions
@@ -450,9 +632,11 @@ function buildLabels() {
     .selectAll('text')
     .data(regionLabelData, (d) => d.id)
     .join('text')
+    .order()
     .attr('class', 'rlabel')
     .classed('sel', (d) => d.sel)
-    .text((d) => d.text);
+    .text((d) => d.text)
+    .each(function () { this.__shown = undefined; });
 }
 
 let overlayRaf = 0, lastCollide = 0;
@@ -476,18 +660,34 @@ function scheduleOverlay(force) {
 }
 
 const charW = (size) => size * 0.56;
+const fmtT = (x, y) => `translate(${x.toFixed(1)},${y.toFixed(1)})`;
+/** Show or hide a label; only touches the DOM when the state actually changes. */
+function setShown(node, show) {
+  if (node.__shown === show) return;
+  node.__shown = show;
+  node.classList.toggle('hidden', !show);
+}
+
 function updateOverlay(collide) {
   const k = cur.k;
   const W = innerWidth, H = innerHeight;
   const zl = Math.log2(k / homeK);
-  const pos = (d) => [cur.applyX(d.p[0]), cur.applyY(d.p[1])];
+  const X = (p) => cur.applyX(p[0]), Y = (p) => cur.applyY(p[1]);
+  const countryNodes = gCountryLabels.node().childNodes;
+  const regionNodes = gRegionLabels.node().childNodes;
+  const cityNodes = gCities.node().childNodes;
 
-  gCountryLabels.selectAll('text').attr('transform', (d) => { const [x, y] = pos(d); return `translate(${x},${y})`; });
-  gRegionLabels.selectAll('text').attr('transform', (d) => { const [x, y] = pos(d); return `translate(${x},${y})`; });
-  gCities.selectAll('g.city').attr('transform', (d) => `translate(${cur.applyX(d.p[0])},${cur.applyY(d.p[1])})`);
-  gMarks.selectAll('g.ring').attr('transform', (d) => `translate(${cur.applyX(d.p[0])},${cur.applyY(d.p[1])})`);
+  // Markers always move with the map (there are few of them).
+  for (const n of cityNodes) n.setAttribute('transform', fmtT(X(n.__data__.p), Y(n.__data__.p)));
+  for (const n of gMarks.node().childNodes) n.setAttribute('transform', fmtT(X(n.__data__.p), Y(n.__data__.p)));
 
-  if (!collide) return;
+  if (!collide) {
+    // Between collision passes, move only the labels that are on screen.
+    for (const n of countryNodes) if (n.__shown) n.setAttribute('transform', fmtT(X(n.__data__.p), Y(n.__data__.p)));
+    for (const n of regionNodes) if (n.__shown) n.setAttribute('transform', fmtT(X(n.__data__.p), Y(n.__data__.p)));
+    return;
+  }
+
   const boxes = [];
   const fits = (x, y, w, h) => {
     if (x + w < 0 || x - w > W || y < -h || y > H + h) return false;
@@ -498,55 +698,69 @@ function updateOverlay(collide) {
   };
 
   // City labels and markers take priority in region view.
-  const cityLabels = gCities.selectAll('g.city');
-  cityLabels.each(function (d) {
-    const [x, y] = [cur.applyX(d.p[0]), cur.applyY(d.p[1])];
+  const cities = [];
+  for (const n of cityNodes) {
+    const d = n.__data__;
+    const x = X(d.p), y = Y(d.p);
     boxes.push([x - 4, y - 4, x + 4, y + 4]);
-  });
-  const citySorted = cityLabels.nodes().map((n) => n.__data__).sort((a, b) => (b === state.city) - (a === state.city) || b.cap - a.cap || a.rank - b.rank);
-  const cityShow = new Set();
-  for (const d of citySorted) {
-    const x = cur.applyX(d.p[0]), y = cur.applyY(d.p[1]);
-    const w = nm(d).length * charW(12) + 4;
-    // Label sits to the right of the dot.
-    if (fits(x + 8 + w / 2, y, w, 14) || d === state.city) cityShow.add(d);
+    cities.push({ n, d, x, y });
   }
-  cityLabels.select('text').classed('hidden', (d) => !cityShow.has(d));
+  cities.sort((a, b) => (b.d === state.city) - (a.d === state.city) || b.d.cap - a.d.cap || a.d.rank - b.d.rank);
+  for (const c of cities) {
+    const w = (c.d._lw ??= nm(c.d).length * charW(12) + 4);
+    // Label sits to the right of the dot.
+    setShown(c.n.lastChild, fits(c.x + 8 + w / 2, c.y, w, 14) || c.d === state.city);
+  }
 
-  // Region labels
-  const regionShow = new Set();
-  for (const d of regionLabelData) {
-    const [x, y] = pos(d);
+  // Region labels (data is pre-sorted: selected first, then by area)
+  for (const n of regionNodes) {
+    const d = n.__data__;
+    const x = X(d.p), y = Y(d.p);
     const size = d.sel ? 13 : 11;
     const w = d.text.length * charW(size) * 1.1;
     const big = d.refW * k > w * 0.7;
-    if ((big || d.sel) && fits(x, y, w, size + 2)) regionShow.add(d.id);
+    const show = (big || d.sel) && fits(x, y, w, size + 2);
+    setShown(n, show);
+    if (show) n.setAttribute('transform', fmtT(x, y));
   }
-  gRegionLabels.selectAll('text').classed('hidden', (d) => !regionShow.has(d.id));
 
   // Country labels: Natural Earth MIN_LABEL rank gates by zoom, then collision.
   const threshold = 3.4 + zl * 1.5;
-  const countryShow = new Set();
-  for (const d of countryLabelData) {
-    if (!d.self && d.ml > threshold) continue;
+  for (const n of countryNodes) {
+    const d = n.__data__;
     // Skip specks (small islands) until they are big enough on screen to read as land.
-    if (!d.self && d.area * k * k < 60) continue;
-    const [x, y] = pos(d);
-    const size = d.ml < 3 ? 12 : d.ml < 4 ? 11 : 10;
-    const w = d.text.length * charW(size) * 1.15;
-    if (fits(x, y, w, size + 2)) countryShow.add(d.id);
+    let show = d.self || (d.ml <= threshold && d.area * k * k >= 60);
+    if (show) {
+      const x = X(d.p), y = Y(d.p);
+      const size = d.ml < 3 ? 12 : d.ml < 4 ? 11 : 10;
+      show = fits(x, y, d.text.length * charW(size) * 1.15, size + 2);
+      if (show) n.setAttribute('transform', fmtT(x, y));
+    }
+    setShown(n, show);
   }
-  gCountryLabels.selectAll('text').classed('hidden', (d) => !countryShow.has(d.id));
 }
 
 // ---------------------------------------------------------------- Tooltip / toast
-function showTooltip(e, title, sub) {
+// Content is rewritten only when the hovered object changes; its size is measured then,
+// and the position is applied once per frame however many pointer events arrive.
+let tipW = 0, tipH = 0, tipX = 0, tipY = 0, tipRaf = 0;
+function setTooltip(title, sub) {
   if (isTouch) return;
-  tooltip.hidden = false;
   tooltip.innerHTML = `<b>${esc(title)}</b>${sub ? `<span>${esc(sub)}</span>` : ''}`;
-  const x = Math.min(e.clientX + 14, innerWidth - tooltip.offsetWidth - 8);
-  const y = Math.min(e.clientY + 16, innerHeight - tooltip.offsetHeight - 8);
-  tooltip.style.transform = `translate(${x}px,${y}px)`;
+  tooltip.hidden = false;
+  tipW = tooltip.offsetWidth;
+  tipH = tooltip.offsetHeight;
+}
+function moveTooltip(e) {
+  if (isTouch || tooltip.hidden) return;
+  tipX = e.clientX; tipY = e.clientY;
+  if (tipRaf) return;
+  tipRaf = requestAnimationFrame(() => {
+    tipRaf = 0;
+    const x = Math.min(tipX + 14, innerWidth - tipW - 8);
+    const y = Math.min(tipY + 16, innerHeight - tipH - 8);
+    tooltip.style.transform = `translate(${x}px,${y}px)`;
+  });
 }
 function hideTooltip() { tooltip.hidden = true; }
 
@@ -588,11 +802,20 @@ function renderChrome() {
     <div class="lg"><i class="sw sw-city"></i>${esc(t('legend.city'))}</div>
     <div class="lg"><i class="sw sw-cap"></i>${esc(t('legend.capital'))}</div>
     <div class="lg"><i class="sw sw-sel"></i>${esc(t('legend.selection'))}</div>
+    <div class="lg"><i class="sw sw-nr"></i>${esc(t('legend.newsArea'))}</div>
+    <div class="lg"><i class="sw sw-nd"></i>${esc(t('legend.newsPoint'))}</div>
+    <div class="lg"><i class="sw sw-ev solid"></i>${esc(t('legend.evSolid'))}</div>
+    <div class="lg"><i class="sw sw-ev"></i>${esc(t('legend.evHollow'))}</div>
+    <div class="lg"><i class="sw hz-sw sh-ring fam-quake"></i>${esc(t('hz.cls').official_measurement)}</div>
+    <div class="lg"><i class="sw hz-sw sh-tri fam-water"></i>${esc(t('hz.cls').official_alert)}</div>
+    <div class="lg"><i class="sw hz-sw sh-sq fam-fire"></i>${esc(t('hz.cls').official_record)}</div>
     <div class="legend-note">${esc(t('legendNote'))}</div>`;
   $('#demo-badge').textContent = t('demo');
   searchInput.placeholder = t('searchPh');
   $('#lang').textContent = getLang() === 'ru' ? 'EN' : 'RU';
   $('#lang').title = getLang() === 'ru' ? 'Switch to English' : 'Переключить на русский';
+  const pt = $('#panel-toggle');
+  pt.title = pt.ariaLabel = panel.classList.contains('collapsed') ? t('showPanel') : t('hidePanel');
 }
 
 // ---------------------------------------------------------------- Panel
@@ -600,7 +823,8 @@ const kv = (rows) =>
   `<dl class="kv">${rows.filter((r) => r[1] != null && r[1] !== '').map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>`;
 const note = (text, kind = 'info') => `<div class="note note-${kind}"><i></i><p>${esc(text)}</p></div>`;
 const provenance = () => `<p class="prov">${esc(t('provenance'))}</p>`;
-const reserved = () => `<section class="reserved"><h3>${esc(t('reserved'))}</h3><p>${esc(t('reservedText'))}</p></section>`;
+// Filled by fillNewsSlot() with backend data (news mentions), independently of the rest of the panel.
+const reserved = () => '<div id="news-slot"></div>';
 
 function head(levelKey, title, sub, back) {
   return `
@@ -640,6 +864,7 @@ function renderPanel() {
           <div class="stat"><b>${fmt(tot.cities)}</b><span>${esc(t('cities'))}</span></div>
         </div>
       </section>
+      ${reserved()}
       <section class="howto"><h3>${esc(t('howto'))}</h3><ol>${t('howtoSteps').map((x) => `<li>${esc(x)}</li>`).join('')}</ol></section>
       ${provenance()}`;
   } else if (s.status === 'loading') {
@@ -665,7 +890,8 @@ function renderPanel() {
         [t('subregion'), esc(c.subregion)],
         [t('sovereign'), c.sovereign && c.sovereign !== c.name ? esc(c.sovereign) : null],
         [typeList.length > 1 ? t('unitTypes') : t('unitType'), typeList.length ? typeStr : null],
-      ])}`;
+      ])}
+      ${reserved()}`;
     if (regions.length) {
       html += listBlock(
         t('regionsOf'),
@@ -682,7 +908,7 @@ function renderPanel() {
       const cities = s.data?.cities || [];
       if (cities.length) html += cityList(cities, c.id);
     }
-    html += reserved() + provenance();
+    html += provenance();
   } else if (s.level === 'region') {
     const r = s.region;
     const cities = visibleCities();
@@ -692,9 +918,10 @@ function renderPanel() {
         [t('country'), `<a href="${hashFor(s.country.id)}">${esc(nm(s.country))}</a>`],
         [t('type'), esc(r.properties.type)],
         [t('iso'), esc(r.properties.iso)],
-      ])}`;
+      ])}
+      ${reserved()}`;
     html += cities.length ? cityList(cities, s.country.id) + `<p class="p-cov">${esc(t('coverageNote')(cities.length))}</p>` : note(t('unavailCities'), 'warn');
-    html += reserved() + provenance();
+    html += provenance();
   } else if (s.level === 'city') {
     const c = s.city;
     const lat = `${Math.abs(c.lat).toFixed(4)}° ${c.lat >= 0 ? 'N' : 'S'}`;
@@ -707,12 +934,13 @@ function renderPanel() {
         [t('coords'), `<span class="mono">${lat}, ${lon}</span>`],
         [t('status'), c.cap ? esc(c.cap === 2 ? t('cap2') : t('cap1')) : null],
       ])}
-      ${note(t('cityPlaceholder'), 'info')}
       ${reserved()}
+      ${note(t('cityPlaceholder'), 'info')}
       ${provenance()}`;
   }
   panelInner.innerHTML = html;
   panelInner.scrollTop = 0;
+  fillNewsSlot();
 }
 
 function cityList(cities, cid) {
@@ -731,7 +959,40 @@ function cityList(cities, cid) {
 
 panelInner.addEventListener('click', (e) => {
   if (e.target.closest('[data-up]')) up();
-  if (e.target.closest('[data-retry]')) { cache.delete(state.country.id); applyRoute(); }
+  if (e.target.closest('[data-retry]')) applyRoute();
+  const win = e.target.closest('[data-news-hours]');
+  if (win) {
+    news.setHours(Number(win.dataset.newsHours));
+    events.setGeo(evState.geo, newsState.hours);
+    hazards.setHours(newsState.hours);
+  }
+  const tabBtn = e.target.closest('[data-dtab]');
+  if (tabBtn) { setTab(tabBtn.dataset.dtab); fillNewsSlot(); }
+  const cat = e.target.closest('[data-ev-cat]');
+  if (cat) events.toggleCat(cat.dataset.evCat);
+  if (e.target.closest('[data-ev-retry]')) events.retry();
+  if (e.target.closest('[data-ev-more]')) events.loadMore();
+  const open = e.target.closest('[data-ev-open]');
+  if (open) events.open(open.dataset.evOpen);
+  if (e.target.closest('[data-ev-close]')) events.close();
+  if (e.target.closest('[data-ev-unfocus]')) events.focus(null);
+  if (e.target.closest('[data-rs-close]')) { clearResearch(); fillNewsSlot(); }
+  const hzOpen = e.target.closest('[data-hz-open]');
+  if (hzOpen) hazards.open(hzOpen.dataset.hzOpen);
+  if (e.target.closest('[data-hz-close]')) hazards.close();
+  if (e.target.closest('[data-hz-retry]')) hazards.retry();
+  if (e.target.closest('[data-rs-ai]')) runSynthesis(fillNewsSlot);
+  if (e.target.closest('[data-news-retry]')) news.retry();
+  if (e.target.closest('[data-news-more]')) news.loadMore();
+});
+panelInner.addEventListener('change', (e) => {
+  if (e.target.closest('[data-hz-toggle]')) hazards.toggle();
+});
+panelInner.addEventListener('submit', (e) => {
+  const form = e.target.closest('[data-rs-form]');
+  if (!form) return;
+  e.preventDefault();
+  runResearch(form.elements.q.value, evState.geo, newsState.hours, getLang(), fillNewsSlot);
 });
 panelInner.addEventListener('input', (e) => {
   const input = e.target.closest('[data-filter]');
@@ -751,7 +1012,7 @@ panelInner.addEventListener('pointerover', (e) => {
   const a = e.target.closest('.p-list a');
   if (!a) return;
   const parts = a.getAttribute('href').replace(/^#\//, '').split('/').map(decodeURIComponent);
-  if (parts.length === 2) setHover(gRegions.selectAll('path').filter((d) => d.id === parts[1]).node());
+  if (parts.length === 2) setHover(state.data?.regionById?.get(parts[1]) || null, 'region');
   if (parts.length === 3) {
     gCities.selectAll('g.city').classed('hover', (d) => d.id === parts[2]);
   }
@@ -762,10 +1023,19 @@ panelInner.addEventListener('pointerout', (e) => {
   gCities.selectAll('g.city').classed('hover', false);
 });
 
-$('#panel-grip').onclick = () => {
-  panel.classList.toggle('collapsed');
-  setTimeout(() => { updateZoomExtent(); flyTo(targetTransform(), 400); }, 260);
-};
+function setPanelCollapsed(on, refit = true) {
+  panel.classList.toggle('collapsed', on);
+  app.classList.toggle('panel-off', on && innerWidth > 820);
+  const btn = $('#panel-toggle');
+  btn.setAttribute('aria-expanded', String(!on));
+  btn.title = btn.ariaLabel = on ? t('showPanel') : t('hidePanel');
+  if (innerWidth > 820) localStorage.setItem('pis-panel', on ? 'off' : 'on');
+  if (refit) setTimeout(() => { updateZoomExtent(); flyTo(targetTransform(), 400); }, 260);
+}
+$('#panel-grip').onclick = () => setPanelCollapsed(!panel.classList.contains('collapsed'));
+$('#panel-toggle').onclick = () => setPanelCollapsed(!panel.classList.contains('collapsed'));
+// Desktop: remember whether the panel was hidden.
+if (innerWidth > 820 && localStorage.getItem('pis-panel') === 'off') setPanelCollapsed(true, false);
 
 // ---------------------------------------------------------------- Search
 let results = [], activeIdx = -1;
@@ -864,7 +1134,12 @@ searchInput.addEventListener('blur', () => setTimeout(closeSearch, 120));
 addEventListener('keydown', (e) => {
   const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
   if (e.key === '/' && !typing) { e.preventDefault(); searchInput.focus(); }
-  else if (e.key === 'Escape' && !typing) up();
+  else if (e.key === 'Escape' && !typing) {
+    if (evState.detail) events.close();
+    else if (hzState.detail) hazards.close();
+    else if (evState.focus) events.focus(null);
+    else up();
+  }
   else if ((e.key === '+' || e.key === '=') && !typing) $('#zoom-in').click();
   else if (e.key === '-' && !typing) $('#zoom-out').click();
 });
@@ -889,10 +1164,12 @@ async function boot() {
   app.dataset.status = 'loading';
   document.querySelector('.progress').classList.add('active');
   try {
-    const [idx, world] = await Promise.all([loadJSON(`${BASE}data/index.json`), loadJSON(`${BASE}data/world.json`)]);
+    const [idx, lo] = await Promise.all([geoRequest('json', 'index.json'), geoRequest('world', 'world-lo.json')]);
     index = idx;
     countriesById = new Map(index.countries.map((c) => [c.id, c]));
-    drawWorld(world);
+    world.lo = lo;
+    drawWorld(lo);
+    applyWorldLod();
   } catch (err) {
     console.error(err);
     app.dataset.status = 'error';
@@ -900,8 +1177,16 @@ async function boot() {
     return;
   }
   updateZoomExtent();
-  svg.call(zoomer.transform, fitTransform(SPHERE_BOUNDS, 1));
+  mapEl.call(zoomer.transform, fitTransform(SPHERE_BOUNDS, 1));
   app.classList.add('ready');
   await applyRoute();
+  // Detailed world in the background; swapped in when zoomed in.
+  geoRequest('world', 'world.json').then((hi) => {
+    world.hi = hi;
+    drawWorld(hi);
+    applyWorldLod();
+    if (state.level !== 'planet') render();
+    else { buildLabels(); scheduleOverlay(true); }
+  }).catch((err) => console.warn('Detailed world unavailable; staying on the light version.', err));
 }
 boot();
